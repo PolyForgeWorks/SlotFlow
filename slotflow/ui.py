@@ -6,6 +6,12 @@ from bpy.types import Menu, Panel, UIList
 from . import ops, transfer
 
 
+def _slot_type_label(slot):
+    enum_items = slot.bl_rna.properties["target_id_type"].enum_items
+    item = enum_items.get(slot.target_id_type)
+    return item.name if item is not None else slot.target_id_type
+
+
 class ACTION_UL_slotflow_slots(UIList):
     bl_idname = "ACTION_UL_slotflow_slots"
 
@@ -16,7 +22,7 @@ class ACTION_UL_slotflow_slots(UIList):
             split = layout.split(factor=0.66, align=True)
             split.prop(slot, "name_display", text="", emboss=False, icon_value=slot.target_id_type_icon)
 
-            fc_count, _, _ = transfer.slot_fcurve_summary(act, slot)
+            fc_count = transfer.slot_fcurve_count(act, slot)
             n_users = len(slot.users())
 
             sub = split.row(align=True)
@@ -52,6 +58,9 @@ class DOPESHEET_PT_slotflow(Panel):
             col.operator("action.slotflow_merge", icon="AUTOMERGE_ON")
             return
 
+        if not act.is_editable:
+            layout.label(text="Linked Action (read-only)", icon="LIBRARY_DATA_DIRECT")
+
         row = layout.row()
         row.template_list(
             "ACTION_UL_slotflow_slots",
@@ -75,12 +84,13 @@ class DOPESHEET_PT_slotflow(Panel):
             box = layout.box()
             fc_count, f_start, f_end = transfer.slot_fcurve_summary(act, slot)
             users = slot.users()
+            type_name = _slot_type_label(slot)
 
             info = box.column(align=True)
             if f_start is not None and f_end is not None:
-                info.label(text=f"Type: {slot.target_id_type}  |  {fc_count} F-Curves  ({int(f_start)}–{int(f_end)})")
+                info.label(text=f"{type_name}  |  {fc_count} F-Curves ({int(f_start)}–{int(f_end)})")
             else:
-                info.label(text=f"Type: {slot.target_id_type}  |  {fc_count} F-Curves")
+                info.label(text=f"{type_name}  |  {fc_count} F-Curves")
 
             if users:
                 names = ", ".join(u.name for u in users[:4])
