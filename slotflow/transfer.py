@@ -6,25 +6,6 @@ from bpy_extras import anim_utils
 
 _SUFFIX_RE = re.compile(r"\.\d{3}$")
 
-_ID_TYPE_MAP = {
-    bpy.types.Object: "OBJECT",
-    bpy.types.Key: "KEY",
-    bpy.types.Camera: "CAMERA",
-    bpy.types.Light: "LIGHT",
-    bpy.types.Mesh: "MESH",
-    bpy.types.Armature: "ARMATURE",
-    bpy.types.Curve: "CURVE",
-    bpy.types.Material: "MATERIAL",
-    bpy.types.NodeTree: "NODETREE",
-}
-
-
-def get_id_type(datablock):
-    for cls, code in _ID_TYPE_MAP.items():
-        if isinstance(datablock, cls):
-            return code
-    return datablock.id_type
-
 
 def iter_object_datablocks(
     objects,
@@ -33,7 +14,6 @@ def iter_object_datablocks(
     include_shapekeys=True,
     include_materials=False,
 ):
-    """Yield deduplicated (datablock, id_type, owner_object) pairs for a set of objects."""
     seen = set()
 
     def _emit(db, owner):
@@ -43,7 +23,7 @@ def iter_object_datablocks(
         if ptr in seen:
             return None
         seen.add(ptr)
-        return (db, get_id_type(db), owner)
+        return (db, db.id_type, owner)
 
     for obj in objects:
         item = _emit(obj, obj)
@@ -51,19 +31,22 @@ def iter_object_datablocks(
             yield item
 
         data = getattr(obj, "data", None)
-        if include_data and data is not None:
+        if data is None:
+            continue
+
+        if include_data:
             item = _emit(data, obj)
             if item:
                 yield item
 
-        if include_shapekeys and data is not None:
+        if include_shapekeys:
             sk = getattr(data, "shape_keys", None)
             if sk is not None:
                 item = _emit(sk, obj)
                 if item:
                     yield item
 
-        if include_materials and data is not None and hasattr(data, "materials"):
+        if include_materials and hasattr(data, "materials"):
             for mat in data.materials:
                 if mat is None:
                     continue
@@ -77,6 +60,23 @@ def iter_object_datablocks(
                         yield item
 
 
+def has_mergeable_targets(objects):
+    """Fast early-exit check for operator poll()."""
+    found = 0
+    for db, _, _ in iter_object_datablocks(
+        objects,
+        include_data=True,
+        include_shapekeys=True,
+        include_materials=True,
+    ):
+        ad = getattr(db, "animation_data", None)
+        if ad is not None and ad.action is not None and ad.action_slot is not None:
+            found += 1
+            if found >= 2:
+                return True
+    return False
+
+
 def collect_animated_targets(
     objects,
     *,
@@ -84,7 +84,6 @@ def collect_animated_targets(
     include_shapekeys=True,
     include_materials=False,
 ):
-    """Return list of (datablock, id_type, action, slot, owner_obj) that have an assigned action slot."""
     targets = []
     for db, id_type, owner in iter_object_datablocks(
         objects,
@@ -102,14 +101,13 @@ def collect_animated_targets(
 def _copy_fcurve_modifiers(src_fc, dst_fc):
     for src_mod in src_fc.modifiers:
         dst_mod = dst_fc.modifiers.new(type=src_mod.type)
+        if src_mod.type == "GENERATOR":
+            dst_mod.poly_order = src_mod.poly_order
         for prop in src_mod.bl_rna.properties:
             ident = prop.identifier
-            if prop.is_readonly or ident in {"rna_type", "type"}:
+            if prop.is_readonly or prop.type == "COLLECTION" or ident in {"rna_type", "type", "coefficients"}:
                 continue
-            val = getattr(src_mod, ident)
-            if prop.type == "COLLECTION":
-                continue
-            setattr(dst_mod, ident, val)
+            setattr(dst_mod, ident, getattr(src_mod, ident))
 
         if src_mod.type == "ENVELOPE":
             for pt in src_mod.control_points:
@@ -117,14 +115,12 @@ def _copy_fcurve_modifiers(src_fc, dst_fc):
                 npt.min = pt.min
                 npt.max = pt.max
         elif src_mod.type == "GENERATOR":
-            dst_mod.poly_order = src_mod.poly_order
-            for i, c in enumerate(src_mod.coefficients):
+            for i, coeff in enumerate(src_mod.coefficients):
                 if i < len(dst_mod.coefficients):
-                    dst_mod.coefficients[i] = c
+                    dst_mod.coefficients[i] = coeff
 
 
 def copy_fcurve(src_fc, dst_cb):
-    """Copy one F-Curve into dst_cb preserving Bezier handles, easing, modifiers, and group."""
     group_name = src_fc.group.name if src_fc.group else ""
     dst_fc = dst_cb.fcurves.find(src_fc.data_path, index=src_fc.array_index)
     if dst_fc is not None:
@@ -154,7 +150,7 @@ def copy_fcurve(src_fc, dst_cb):
             dst_kp.amplitude = src_kp.amplitude
             dst_kp.period = src_kp.period
             dst_kp.back = src_kp.back
-            # Set handles as FREE first so Blender does not recompute them while assigning coords.
+            # Switch to FREE before writing handle coords so auto-handles do not overwrite them.
             dst_kp.handle_left_type = "FREE"
             dst_kp.handle_right_type = "FREE"
             dst_kp.handle_left = src_kp.handle_left
@@ -170,17 +166,13 @@ def copy_fcurve(src_fc, dst_cb):
 def copy_channelbag(src_cb, dst_cb):
     if src_cb is None or dst_cb is None:
         return 0
-    count = 0
     for src_fc in src_cb.fcurves:
         copy_fcurve(src_fc, dst_cb)
-        count += 1
-    return count
+    return len(src_cb.fcurves)
 
 
 def _unique_slot_name(action, id_type, base_name):
-    existing = {
-        s.name_display for s in action.slots if s.target_id_type == id_type
-    }
+    existing = {s.name_display for s in action.slots if s.target_id_type == id_type}
     if base_name not in existing:
         return base_name
     i = 1
@@ -190,10 +182,8 @@ def _unique_slot_name(action, id_type, base_name):
 
 
 def merge_targets_to_action(targets, action_name, *, keep_originals=True):
-    """Merge animated datablocks into one unified Slotted Action. Returns (action, slots_created)."""
     merged = bpy.data.actions.new(name=action_name)
     source_actions = set()
-    created = 0
 
     for db, id_type, src_act, src_slot, owner in targets:
         source_actions.add(src_act)
@@ -207,24 +197,25 @@ def merge_targets_to_action(targets, action_name, *, keep_originals=True):
 
         db.animation_data.action = merged
         db.animation_data.action_slot = dst_slot
-        created += 1
 
     if not keep_originals:
         for act in source_actions:
             if act != merged and act.users == 0:
                 bpy.data.actions.remove(act)
 
-    return merged, created
+    return merged, len(targets)
 
 
 def unpack_action_slots(action, slots, *, rebind_users=True):
-    """Split given slots of a Slotted Action into individual single-slot Actions."""
-    created_actions = []
+    created = []
     for slot in list(slots):
-        new_name = f"{action.name}_{slot.name_display}"
-        new_act = bpy.data.actions.new(name=new_name)
-        new_slot = new_act.slots.new(id_type=slot.target_id_type, name=slot.name_display)
+        new_act = bpy.data.actions.new(name=f"{action.name}_{slot.name_display}")
+        new_act.use_frame_range = action.use_frame_range
+        new_act.frame_start = action.frame_start
+        new_act.frame_end = action.frame_end
+        new_act.use_cyclic = action.use_cyclic
 
+        new_slot = new_act.slots.new(id_type=slot.target_id_type, name=slot.name_display)
         src_cb = anim_utils.action_get_channelbag_for_slot(action, slot)
         dst_cb = anim_utils.action_ensure_channelbag_for_slot(new_act, new_slot)
         copy_channelbag(src_cb, dst_cb)
@@ -236,8 +227,8 @@ def unpack_action_slots(action, slots, *, rebind_users=True):
                     ad.action = new_act
                     ad.action_slot = new_slot
 
-        created_actions.append(new_act)
-    return created_actions
+        created.append(new_act)
+    return created
 
 
 def duplicate_slot_with_curves(action, src_slot):
@@ -262,7 +253,6 @@ def autobind_action_to_objects(
     include_materials=False,
     overwrite_existing=False,
 ):
-    """Match slots in `action` to selected datablocks by ID type and display name."""
     candidates = list(
         iter_object_datablocks(
             objects,
@@ -281,16 +271,13 @@ def autobind_action_to_objects(
         s_norm = _norm_name(s_exact)
 
         match = None
-        # Pass 1: exact name match (or "Owner_Data" composite name produced by Merge).
         for db, id_type, owner in candidates:
             if id_type != s_type or db.as_pointer() in used_ptrs:
                 continue
-            composite = f"{owner.name}_{db.name}"
-            if db.name == s_exact or composite == s_exact:
+            if db.name == s_exact or f"{owner.name}_{db.name}" == s_exact:
                 match = db
                 break
 
-        # Pass 2: normalized match ignoring numeric .001 suffixes on either owner or data name.
         if match is None:
             for db, id_type, owner in candidates:
                 if id_type != s_type or db.as_pointer() in used_ptrs:
@@ -304,9 +291,8 @@ def autobind_action_to_objects(
             continue
 
         ad = match.animation_data
-        if ad is not None and ad.action is not None and not overwrite_existing:
-            if ad.action != action:
-                continue
+        if ad is not None and ad.action is not None and ad.action != action and not overwrite_existing:
+            continue
         if ad is None:
             ad = match.animation_data_create()
 
@@ -319,7 +305,6 @@ def autobind_action_to_objects(
 
 
 def resolve_slot_owner_objects(scene, slot):
-    """Return all scene Objects whose own or nested datablock uses `slot`."""
     user_ptrs = {u.as_pointer() for u in slot.users()}
     if not user_ptrs:
         return []
@@ -351,6 +336,11 @@ def resolve_slot_owner_objects(scene, slot):
                     matched.append(obj)
                     break
     return matched
+
+
+def slot_fcurve_count(action, slot):
+    cb = anim_utils.action_get_channelbag_for_slot(action, slot)
+    return 0 if cb is None else len(cb.fcurves)
 
 
 def slot_fcurve_summary(action, slot):
