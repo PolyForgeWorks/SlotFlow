@@ -56,18 +56,43 @@ class ACTION_OT_slotflow_merge(Operator):
 
     @classmethod
     def poll(cls, context):
-        objs = context.selected_objects
-        if not objs:
-            return False
-        targets = transfer.collect_animated_targets(
-            objs, include_data=True, include_shapekeys=True, include_materials=True
-        )
-        return len(targets) >= 2
+        return bool(context.selected_objects) and transfer.has_mergeable_targets(context.selected_objects)
 
     def invoke(self, context, event):
         if context.active_object:
             self.action_name = f"{context.active_object.name}_Combined"
+        # Auto-enable materials if selected objects only reach 2+ targets when materials are included.
+        base = transfer.collect_animated_targets(
+            context.selected_objects,
+            include_data=self.include_data,
+            include_shapekeys=self.include_shapekeys,
+            include_materials=False,
+        )
+        if len(base) < 2:
+            self.include_materials = True
         return context.window_manager.invoke_props_dialog(self, width=340)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "action_name")
+        col = layout.column(align=True)
+        col.prop(self, "include_data")
+        col.prop(self, "include_shapekeys")
+        col.prop(self, "include_materials")
+        layout.prop(self, "keep_originals")
+
+        n = len(
+            transfer.collect_animated_targets(
+                context.selected_objects,
+                include_data=self.include_data,
+                include_shapekeys=self.include_shapekeys,
+                include_materials=self.include_materials,
+            )
+        )
+        layout.label(
+            text=f"Found {n} animated datablock(s) to merge",
+            icon="INFO" if n >= 2 else "ERROR",
+        )
 
     def execute(self, context):
         targets = transfer.collect_animated_targets(
@@ -85,6 +110,8 @@ class ACTION_OT_slotflow_merge(Operator):
             self.action_name.strip() or "MergedAction",
             keep_originals=self.keep_originals,
         )
+        if len(merged.slots) > 0:
+            merged.slots.active = merged.slots[0]
         context.window_manager.slotflow_active_slot_index = 0
         self.report({"INFO"}, f"Merged {count} slots into '{merged.name}'")
         return {"FINISHED"}
@@ -249,7 +276,7 @@ class ACTION_OT_slotflow_duplicate_slot(Operator):
     @classmethod
     def poll(cls, context):
         act = get_context_action(context)
-        return act is not None and get_selected_slot(context, act) is not None
+        return act is not None and act.is_editable and get_selected_slot(context, act) is not None
 
     def execute(self, context):
         act = get_context_action(context)
@@ -270,7 +297,7 @@ class ACTION_OT_slotflow_remove_slot(Operator):
     @classmethod
     def poll(cls, context):
         act = get_context_action(context)
-        return act is not None and get_selected_slot(context, act) is not None
+        return act is not None and act.is_editable and get_selected_slot(context, act) is not None
 
     def execute(self, context):
         act = get_context_action(context)
@@ -292,7 +319,7 @@ class ACTION_OT_slotflow_purge_unused(Operator):
     @classmethod
     def poll(cls, context):
         act = get_context_action(context)
-        if act is None or len(act.slots) == 0:
+        if act is None or not act.is_editable or len(act.slots) == 0:
             return False
         return any(len(s.users()) == 0 for s in act.slots)
 
