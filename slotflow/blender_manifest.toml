@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+
+id = "slotflow"
+version = "1.0.0"
+name = "SlotFlow"
+tagline = "Merge, unpack, auto-bind and manage Blender 5.x Action Slots"
+maintainer = "PolyForgeWorks"
+type = "add-on"
+website = "https://polyforgeworks.github.io"
+
+tags = ["Animation"]
+blender_version_min = "5.0.0"
+license = ["SPDX:GPL-3.0-or-later"]
