@@ -73,7 +73,7 @@ def build_complex_animated_scene():
     cam_data.lens = 85.0
     cam_data.keyframe_insert("lens", frame=24)
 
-    # 3. Animated Point Light (Object + Light Energy + NOISE modifier!)
+    # 3. Animated Point Light (Object + Light Energy + NOISE + higher-order GENERATOR modifier)
     ld = bpy.data.lights.new("KeyLightData", type="POINT")
     lo = bpy.data.objects.new("KeyLight", ld)
     scene.collection.objects.link(lo)
@@ -86,6 +86,13 @@ def build_complex_animated_scene():
     nm = fc_e.modifiers.new(type="NOISE")
     nm.strength = 45.0
     nm.scale = 3.5
+    gm = fc_e.modifiers.new(type="GENERATOR")
+    gm.use_additive = True
+    gm.poly_order = 3
+    gm.coefficients[0] = 2.0
+    gm.coefficients[1] = 0.5
+    gm.coefficients[2] = -0.02
+    gm.coefficients[3] = 0.001
 
     return hero, cam_obj, lo
 
@@ -164,14 +171,23 @@ def main():
     assert [o.name for o in bpy.context.selected_objects] == ["HeroProp"]
     print("[SELECT USERS OK] Resolved Shape Key slot back to owner Object 'HeroProp'!")
 
-    # Test Unpack Slots back to individual standalone Actions + verify 100% parity!
+    # Set explicit manual frame range & cyclic flag on merged Action, then test Unpack preserves them
+    merged.use_frame_range = True
+    merged.frame_start = 1.0
+    merged.frame_end = 24.0
+    merged.use_cyclic = True
+
     assert bpy.ops.action.slotflow_unpack(active_slot_only=False, rebind_users=True) == {"FINISHED"}
     assert hero.animation_data.action != merged
     assert cam_obj.data.animation_data.action != merged
+    unpacked_hero_act = hero.animation_data.action
+    assert unpacked_hero_act.use_frame_range is True
+    assert unpacked_hero_act.frame_start == 1.0 and unpacked_hero_act.frame_end == 24.0
+    assert unpacked_hero_act.use_cyclic is True
     after_unpack = sample_scene_state(scene, hero, cam_obj, lo)
     for f in truth:
         assert after_unpack[f] == truth[f], f"Frame {f} mismatch after unpack!\n  Expected: {truth[f]}\n  Got:      {after_unpack[f]}"
-    print("[UNPACK OK] 100% lossless frame evaluation after Unpack to standalone Actions!")
+    print("[UNPACK OK] Lossless frame evaluation and manual frame range preserved after Unpack.")
 
     # Test Smart Auto-Bind on a fresh un-animated scene copy (`HeroProp.001`, `ShotCam.001`)!
     bpy.ops.mesh.primitive_cube_add(location=(5.0, 0.0, 0.0))
